@@ -256,7 +256,7 @@ pub fn parse_notify_pass(line: &str) -> Option<PrivacyState> {
 }
 
 /// Out-of-band privacy-channel token for "the device keyguard is locked" (derived
-/// from `DEVICE_INFO:is_lock`, not `NOTIFY_PASS`). Kept distinct from the
+/// from `DEVICE_INFO:is_lock` or `PHONE_TO_PC_IS_LOOK`, not `NOTIFY_PASS`). Kept distinct from the
 /// [`PrivacyState`] tokens so the PC can track the keyguard lock independently of the
 /// foreground-window privacy state — the phone reports `NOTIFY_PASS:clear` even while
 /// locked, which must not clear the "please unlock" prompt.
@@ -274,6 +274,18 @@ pub fn parse_device_info_lock(line: &str) -> Option<bool> {
     let body = line.strip_prefix("DEVICE_INFO:")?;
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     Some(v.get("is_lock").and_then(|x| x.as_bool()).unwrap_or(false))
+}
+
+/// Parse the phone's `PHONE_TO_PC_IS_LOOK:{…,"isLock":bool,…}` (its spelling) on
+/// `/mirror/control` for the keyguard state. On Android 17, PCSuite 7.0.0.07
+/// reports locking mid-mirror only this way: it drops the `NOTIFY_PASS`
+/// `lockScreen` event (`ChannelHandler.sendNotifyPassToSink`: "ard17 ignore
+/// LOCK_SCREEN"), and `DEVICE_INFO:is_lock` comes once, right after
+/// `SCREEN_START`. Returns `None` for any other message.
+pub fn parse_is_look(line: &str) -> Option<bool> {
+    let body = line.strip_prefix("PHONE_TO_PC_IS_LOOK:")?;
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    v.get("isLock")?.as_bool()
 }
 
 #[cfg(test)]
@@ -407,5 +419,18 @@ mod tests {
         );
         // Missing field → not locked (older phones omit it).
         assert_eq!(parse_device_info_lock(r#"DEVICE_INFO:{"sessionId":1}"#), Some(false));
+    }
+
+    #[test]
+    fn is_look_parse() {
+        // The body is Gson's PhoneConfigInfo (null packageName left out).
+        let locked = r#"PHONE_TO_PC_IS_LOOK:{"isLauncher":false,"isLock":true,"navigationGestureOn":false,"sessionId":0}"#;
+        assert_eq!(parse_is_look(locked), Some(true));
+        let open = r#"PHONE_TO_PC_IS_LOOK:{"isLauncher":false,"isLock":false,"navigationGestureOn":false,"sessionId":0}"#;
+        assert_eq!(parse_is_look(open), Some(false));
+        // Its look-alike carries isLock too, but isn't a lock event.
+        let launcher = r#"PHONE_TO_PC_UPLOAD_IS_LAUNCHER:{"isLauncher":true,"isLock":false,"sessionId":0}"#;
+        assert_eq!(parse_is_look(launcher), None);
+        assert_eq!(parse_is_look("PHONE_TO_PC_IS_LOOK:{}"), None);
     }
 }

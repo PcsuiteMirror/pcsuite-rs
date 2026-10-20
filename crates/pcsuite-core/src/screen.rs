@@ -625,6 +625,13 @@ async fn input_read_loop(
                 if let Some(state) = screen::parse_notify_pass(&t) {
                     // Privacy events are rare; drop rather than block if unread.
                     let _ = evt_tx.try_send(state.token().to_string());
+                } else if let Some(locked) = screen::parse_is_look(&t) {
+                    // Android 17's mid-mirror lock signal (see `parse_is_look`). The
+                    // unlock needs no token: the first real frame clears the lock.
+                    if locked {
+                        tracing::info!(target: "mirror_lock", "PHONE_TO_PC_IS_LOOK isLock=true → screen locked");
+                        let _ = evt_tx.try_send(screen::SCREEN_LOCKED.to_string());
+                    }
                 } else if let Some(ev) = input::parse_input_event(&t) {
                     let s = match ev {
                         input::InputEvent::Cursor { x, y } => format!("{x},{y}"),

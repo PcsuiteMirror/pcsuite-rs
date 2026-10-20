@@ -95,6 +95,19 @@ impl Drop for Session {
     }
 }
 
+/// The newest encryption-protocol version (`enpVer` in the phone's `/version`
+/// reply) this app speaks. The official 7.0.6 desktop has the same ceiling
+/// (`UPGRADE.ENP_MIN_VERSION`) and refuses a phone above it with "update the
+/// desktop" (`PC_NEED_UPDATE`). We only warn: nothing says which part a newer
+/// version changes, and refusing could block a connection that would work.
+const ENP_MAX_VERSION: i64 = 1;
+
+/// `data.enpVer` from a `/version` reply.
+fn enp_ver(resp: &str) -> Option<i64> {
+    let v: serde_json::Value = serde_json::from_str(resp).ok()?;
+    v.get("data")?.get("enpVer")?.as_i64()
+}
+
 /// The two control-HTTP calls the official desktop makes on 10380 **before** opening
 /// the control WS — `checkVersion` then `checkBaseInfo` (Electron
 /// `websocket-manager.connect_device2`, confirmed against the official Windows service
@@ -119,7 +132,16 @@ pub async fn pre_ws_probe(data_ip: &str, token: &str, conn_id: &str) {
         "isAutoConnect": false,
     });
     match crate::mdfs::post_version(data_ip, token, &body).await {
-        Ok(resp) => tracing::info!(resp = %resp.chars().take(80).collect::<String>(), "/version"),
+        Ok(resp) => {
+            tracing::info!(resp = %resp.chars().take(80).collect::<String>(), "/version");
+            if let Some(v) = enp_ver(&resp).filter(|v| *v > ENP_MAX_VERSION) {
+                tracing::warn!(
+                    enp_ver = v,
+                    "phone speaks a newer encryption protocol than this app (enpVer > {ENP_MAX_VERSION}); \
+                     the official desktop refuses such a phone and asks for an update — expect this connection to fail"
+                );
+            }
+        }
         Err(e) => tracing::info!(err = %format!("{e:#}"), "/version (best effort)"),
     }
     let id = config::default_identity();
@@ -701,4 +723,20 @@ async fn control_task(
         "[control] WS ended"
     );
     let _ = dead_tx.send(Some(reason));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enp_ver_from_version_reply() {
+        // Today's reply from the user's phone (PCSuite 7.0.0.07).
+        let resp = r#"{"code":"0000","data":{"connBaseVersionCode":3134,"enpVer":1,"isAutoConnect":true,"pcSuiteVersionCode":70007,"version":"7.0.0.07"},"msg":"success"}"#;
+        assert_eq!(enp_ver(resp), Some(1));
+        assert_eq!(enp_ver(r#"{"code":"0000","data":{"enpVer":2}}"#), Some(2));
+        // Older phones don't send it; nothing to warn about.
+        assert_eq!(enp_ver(r#"{"code":"0000","data":{"version":"6.0.0.11"}}"#), None);
+        assert_eq!(enp_ver("not json"), None);
+    }
 }
