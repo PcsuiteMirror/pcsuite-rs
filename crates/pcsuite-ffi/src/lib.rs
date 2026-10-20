@@ -118,6 +118,20 @@ mod ffi {
         fn next_notification(&self) -> String;
         // Ask the notify poller to stop (mirror of stop_verify for notifications).
         fn stop_notify(&self);
+
+        // Whole-device backup (整机备份). USB sessions only: the phone refuses it
+        // over Wi-Fi. Opens the phone's /backup/message channel and serves its
+        // backup app from `root` (created when missing); `history` lists earlier
+        // backup directories, one per line. Then poll next_backup_event().
+        fn enable_backup(&self, root: String, history: String) -> Result<(), String>;
+        // Open the phone's 「备份至电脑」 page: "opened", or "power_save" when the
+        // phone's super power saving blocks backup. Blocks up to ~3 s.
+        fn open_phone_backup(&self) -> Result<String, String>;
+        // Block for the next backup event, a JSON object with a "type" (see
+        // pcsuite_core::backup::start). Empty = stop_backup() or the session ended.
+        fn next_backup_event(&self) -> String;
+        // Stop the poller and close the backup channel.
+        fn stop_backup(&self);
         // Block until the phone's connection center asks this PC to do something with
         // one of its function buttons, returning "<name>\t<msgId>" ("" = stopped /
         // session over). Names: openVivoScreen (start mirroring — the phone's 「投屏」),
@@ -529,6 +543,10 @@ pub struct PcSession {
     // Notification relay — mirror of the verify channel/stop pair.
     notify_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     notify_stop: std::sync::atomic::AtomicBool,
+    // Whole-device backup channel and its event poller (mirror of notify).
+    backup: tokio::sync::Mutex<Option<pcsuite_core::backup::BackupHandle>>,
+    backup_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
+    backup_stop: std::sync::atomic::AtomicBool,
     // File-transfer receiver — mirror of the notify channel/stop pair.
     filetrans_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     filetrans_stop: std::sync::atomic::AtomicBool,
@@ -835,6 +853,63 @@ impl PcSession {
 
     fn stop_notify(&self) {
         self.notify_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn enable_backup(&self, root: String, history: String) -> Result<(), String> {
+        use pcsuite_core::backup::{self, BackupConfig};
+        self.backup_stop.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        *self.backup_rx.lock().unwrap() = Some(rx);
+        let cfg = BackupConfig {
+            data_ip: self.data_ip.clone(),
+            token: self.token.clone(),
+            root: root.into(),
+            history: history.lines().filter(|l| !l.is_empty()).map(Into::into).collect(),
+        };
+        rt().block_on(async {
+            let handle = backup::start(cfg, tx).await.map_err(|e| format!("{e:#}"))?;
+            *self.backup.lock().await = Some(handle);
+            Ok(())
+        })
+    }
+
+    fn open_phone_backup(&self) -> Result<String, String> {
+        use pcsuite_core::backup::OpenPage;
+        rt().block_on(async {
+            let guard = self.backup.lock().await;
+            let handle = guard.as_ref().ok_or("backup isn't enabled on this session")?;
+            match handle.open_phone_page().await.map_err(|e| format!("{e:#}"))? {
+                OpenPage::Opened => Ok("opened".to_string()),
+                OpenPage::PowerSave => Ok("power_save".to_string()),
+            }
+        })
+    }
+
+    fn next_backup_event(&self) -> String {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let rx = self.backup_rx.lock().unwrap().take();
+        let Some(mut rx) = rx else { return String::new() };
+        let msg = rt().block_on(async {
+            loop {
+                if self.backup_stop.load(Ordering::Relaxed) {
+                    return None;
+                }
+                match tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+                    Ok(v) => return v, // Some(event) or None (channel closed)
+                    Err(_) => continue,
+                }
+            }
+        });
+        *self.backup_rx.lock().unwrap() = Some(rx);
+        msg.unwrap_or_default()
+    }
+
+    fn stop_backup(&self) {
+        self.backup_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        rt().block_on(async {
+            self.backup.lock().await.take();
+        });
     }
 
     /// Block until the phone's connection center asks this PC to do something (its
@@ -2108,6 +2183,9 @@ fn pcsuite_connect_usb() -> Result<PcSession, String> {
         verify_stop: std::sync::atomic::AtomicBool::new(false),
         notify_rx: std::sync::Mutex::new(None),
         notify_stop: std::sync::atomic::AtomicBool::new(false),
+        backup: tokio::sync::Mutex::new(None),
+        backup_rx: std::sync::Mutex::new(None),
+        backup_stop: std::sync::atomic::AtomicBool::new(false),
         filetrans_rx: std::sync::Mutex::new(None),
         filetrans_stop: std::sync::atomic::AtomicBool::new(false),
         share_recv: std::sync::Mutex::new(None),
@@ -2223,6 +2301,9 @@ fn build_wlan_session(
         verify_stop: std::sync::atomic::AtomicBool::new(false),
         notify_rx: std::sync::Mutex::new(None),
         notify_stop: std::sync::atomic::AtomicBool::new(false),
+        backup: tokio::sync::Mutex::new(None),
+        backup_rx: std::sync::Mutex::new(None),
+        backup_stop: std::sync::atomic::AtomicBool::new(false),
         filetrans_rx: std::sync::Mutex::new(None),
         filetrans_stop: std::sync::atomic::AtomicBool::new(false),
         share_recv: std::sync::Mutex::new(None),

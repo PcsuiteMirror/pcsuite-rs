@@ -779,7 +779,7 @@ fn extract_tar_to_dir(mut src: impl std::io::Read, out_dir: &std::path::Path) ->
 }
 
 /// Fill one 512-byte tar block. `Ok(false)` = EOF before any byte of it.
-fn read_block(src: &mut impl std::io::Read, block: &mut [u8; 512]) -> std::io::Result<bool> {
+pub(crate) fn read_block(src: &mut impl std::io::Read, block: &mut [u8; 512]) -> std::io::Result<bool> {
     let mut got = 0;
     while got < block.len() {
         match src.read(&mut block[got..])? {
@@ -791,7 +791,7 @@ fn read_block(src: &mut impl std::io::Read, block: &mut [u8; 512]) -> std::io::R
     Ok(true)
 }
 
-fn skip(src: &mut impl std::io::Read, n: u64) -> Result<()> {
+pub(crate) fn skip(src: &mut impl std::io::Read, n: u64) -> Result<()> {
     let skipped = std::io::copy(&mut std::io::Read::take(src, n), &mut std::io::sink()).context("read tar padding")?;
     if skipped != n {
         bail!("tar stream ended inside padding");
@@ -801,7 +801,7 @@ fn skip(src: &mut impl std::io::Read, n: u64) -> Result<()> {
 
 /// A numeric header field: octal text, or GNU base-256 (high bit of the first byte
 /// set) for sizes past 8 GiB.
-fn tar_size(field: &[u8]) -> u64 {
+pub(crate) fn tar_size(field: &[u8]) -> u64 {
     if field.first().is_some_and(|b| b & 0x80 != 0) {
         return field[1..].iter().fold(0u64, |n, &b| (n << 8) | b as u64);
     }
@@ -816,7 +816,7 @@ fn tar_size(field: &[u8]) -> u64 {
 
 /// Entry name from the header: `name`, joined under `prefix` for POSIX ustar
 /// (GNU headers reuse the prefix area for atime/ctime, so only `ustar\0` counts).
-fn ustar_name(hdr: &[u8; 512]) -> String {
+pub(crate) fn ustar_name(hdr: &[u8; 512]) -> String {
     let field = |r: std::ops::Range<usize>| {
         let raw = &hdr[r];
         let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -833,7 +833,7 @@ fn ustar_name(hdr: &[u8; 512]) -> String {
 }
 
 /// The `path=` record of a pax extended header (`"<len> path=<value>\n"` records).
-fn pax_path(meta: &[u8]) -> Option<String> {
+pub(crate) fn pax_path(meta: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(meta);
     text.lines()
         .find_map(|rec| rec.split_once(' ').and_then(|(_, kv)| kv.strip_prefix("path=")))
@@ -857,7 +857,7 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 }
 
 /// Streaming decoder for an HTTP/1.1 chunked body.
-struct ChunkedReader<R: std::io::BufRead> {
+pub(crate) struct ChunkedReader<R: std::io::BufRead> {
     inner: R,
     /// Bytes left in the current chunk.
     left: u64,
@@ -867,7 +867,7 @@ struct ChunkedReader<R: std::io::BufRead> {
 }
 
 impl<R: std::io::BufRead> ChunkedReader<R> {
-    fn new(inner: R) -> Self {
+    pub(crate) fn new(inner: R) -> Self {
         ChunkedReader { inner, left: 0, trailing_crlf: false, done: false }
     }
 }

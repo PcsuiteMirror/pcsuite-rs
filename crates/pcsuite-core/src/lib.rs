@@ -10,6 +10,7 @@
 //! No UI, no FFI, no decode: a frontend (FFI lib, IPC daemon, …) can wrap this.
 
 pub mod adb;
+pub mod backup;
 pub mod clipboard;
 pub mod cloud;
 pub mod cloudshare;

@@ -244,6 +244,22 @@ extension PcSessionRef {
         __swift_bridge__$PcSession$stop_notify(ptr)
     }
 
+    public func enable_backup<GenericIntoRustString: IntoRustString>(_ root: GenericIntoRustString, _ history: GenericIntoRustString) throws -> () {
+        try { let val = __swift_bridge__$PcSession$enable_backup(ptr, { let rustString = root.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), { let rustString = history.intoRustString(); rustString.isOwned = false; return rustString.ptr }()); if val != nil { throw RustString(ptr: val!) } else { return } }()
+    }
+
+    public func open_phone_backup() throws -> RustString {
+        try { let val = __swift_bridge__$PcSession$open_phone_backup(ptr); if val.is_ok { return RustString(ptr: val.ok_or_err!) } else { throw RustString(ptr: val.ok_or_err!) } }()
+    }
+
+    public func next_backup_event() -> RustString {
+        RustString(ptr: __swift_bridge__$PcSession$next_backup_event(ptr))
+    }
+
+    public func stop_backup() {
+        __swift_bridge__$PcSession$stop_backup(ptr)
+    }
+
     public func next_connect_center_request() -> RustString {
         RustString(ptr: __swift_bridge__$PcSession$next_connect_center_request(ptr))
     }
