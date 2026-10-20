@@ -83,7 +83,7 @@ pub enum DeadReason {
     /// literal `"close"` text the official apps use for a graceful disconnect.
     Closed,
     /// The link went away under us: cable out, Wi-Fi gone, phone died, keepalive
-    /// send failed.
+    /// send failed, or the phone went silent and stopped answering `/test`.
     Lost,
 }
 
@@ -161,7 +161,14 @@ impl Session {
             last_shadow: last_shadow.clone(),
         };
         let (dead_tx, dead_rx) = watch::channel(None);
-        let task = tokio::spawn(control_task(ws, out_rx, in_tx, last_shadow, dead_tx));
+        let task = tokio::spawn(control_task(
+            ws,
+            out_rx,
+            in_tx,
+            last_shadow,
+            dead_tx,
+            data_ip.to_string(),
+        ));
         Ok(Session {
             control,
             data_ip: data_ip.to_string(),
@@ -336,6 +343,7 @@ impl Session {
             cfg.vdfs_fetch_port,
             cfg.recv_from_phone,
             self.clip_link.clone(),
+            Some(self.control.clone()),
         );
         let listener = TcpListener::bind(format!("{}:8904", cfg.bind_addr))
             .await
@@ -352,6 +360,14 @@ impl Session {
                 Ok(task) => self.tasks.push(task),
                 Err(e) => tracing::warn!(err = %e, "vdfs 5679 server unavailable (PC→phone images off)"),
             }
+        }
+        // Phone→PC text that rides the control WS instead of 8904.
+        if cfg.recv_from_phone {
+            self.tasks.push(clipboard::spawn_control_listener(
+                self.control.clone(),
+                shared.clone(),
+                backend.clone(),
+            ));
         }
         // OS-clipboard watcher (PC→phone) — only when that direction is enabled.
         if cfg.send_to_phone {
@@ -513,6 +529,30 @@ impl ScreenStream {
     }
 }
 
+/// How long the phone may say nothing on the control WS before we ask whether it
+/// is still there, and how long that question gets. The official desktop waits
+/// 30 s (`MobileDevice.initHeartBeatTimeoutHandlerTimer`; 3 s for its
+/// `testPhoneNetStatus`), which leaves the menu saying "connected" for half a
+/// minute after the phone is gone. A live phone speaks every ~3 s, and the probe
+/// keeps a quiet one connected, so 10 s costs nothing but the odd `/test`.
+const SILENCE_PROBE_AFTER: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Ask the phone's `/test` route whether it is reachable. `/test` is the one 10380
+/// route the phone serves without a token; any other route asked without one makes
+/// it end the whole session.
+fn spawn_silence_probe(host: String) -> JoinHandle<std::result::Result<(), String>> {
+    tokio::spawn(async move {
+        let req = crate::mdfs::raw_request(&host, "", "", "GET", "/test", None);
+        match timeout(PROBE_TIMEOUT, req).await {
+            Ok(Ok((200, _))) => Ok(()),
+            Ok(Ok((status, _))) => Err(format!("/test -> HTTP {status}")),
+            Ok(Err(e)) => Err(format!("/test: {e:#}")),
+            Err(_) => Err(format!("/test: no answer in {}s", PROBE_TIMEOUT.as_secs())),
+        }
+    })
+}
+
 /// The control-WS owner: read+broadcast incoming, drain+send outgoing, keepalive.
 /// Every exit path means the connection is gone, so it sets `dead_tx` on the way
 /// out — the one liveness signal the app watches to decide about reconnecting —
@@ -525,8 +565,17 @@ async fn control_task(
     in_tx: broadcast::Sender<String>,
     last_shadow: Arc<Mutex<Option<String>>>,
     dead_tx: watch::Sender<Option<DeadReason>>,
+    probe_host: String,
 ) {
     let mut last_ka = Instant::now();
+    // A phone that drops off the network sends nothing, and our keepalives keep
+    // landing in the local send buffer, so the read/write checks below can take
+    // minutes to notice (112 s seen) while the app still says "connected". Like
+    // the official desktop: after SILENCE_PROBE_AFTER with nothing from the phone,
+    // ask its `/test` route; give up only when that fails too. A phone that is
+    // merely quiet answers, and buys another SILENCE_PROBE_AFTER.
+    let mut quiet_since = Instant::now();
+    let mut probe: Option<(Instant, JoinHandle<std::result::Result<(), String>>)> = None;
     // The phone announces a deliberate disconnect the same way we do (see
     // `shutdown_clipboard`): a `"close"` text, then the socket goes. Remember it
     // so the exit that follows is attributed to the phone, not the network.
@@ -541,6 +590,7 @@ async fn control_task(
         let got = timeout(Duration::from_millis(200), ws.recv()).await;
         if matches!(got, Ok(Ok(_))) {
             last_rx = Instant::now();
+            quiet_since = last_rx;
         }
         match got {
             Ok(Ok(WsFrame::Text(t))) => {
@@ -559,7 +609,9 @@ async fn control_task(
                 // File-transfer debugging: surface any file-share related frame
                 // verbatim (matched or not) so a phone-initiated「快传」that our
                 // parser doesn't recognize still shows up in the log.
-                if t.contains("FILE") || t.contains("TRANS") {
+                if (t.contains("FILE") || t.contains("TRANS"))
+                    && !t.starts_with(clip::CLIPBOARD_TEXT_PREFIX)
+                {
                     tracing::info!("[control] file-related frame: {}", &t[..t.len().min(500)]);
                 }
                 last_text = t.chars().take(120).collect();
@@ -610,7 +662,33 @@ async fn control_task(
             }
             last_ka = Instant::now();
         }
+        if probe.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            let (started, h) = probe.take().expect("checked above");
+            let silent_s = quiet_since.elapsed().as_secs();
+            match h.await {
+                Ok(Ok(())) => {
+                    tracing::info!(silent_s, "[control] phone quiet, but /test answered");
+                    quiet_since = Instant::now();
+                }
+                // The phone spoke while the probe was out: it is there after all.
+                Ok(Err(_)) | Err(_) if last_rx > started => {}
+                Ok(Err(e)) => {
+                    why = format!("phone silent {silent_s}s and {e}");
+                    break 'run DeadReason::Lost;
+                }
+                Err(e) => {
+                    why = format!("phone silent {silent_s}s and the /test probe died: {e}");
+                    break 'run DeadReason::Lost;
+                }
+            }
+        }
+        if probe.is_none() && quiet_since.elapsed() >= SILENCE_PROBE_AFTER {
+            probe = Some((Instant::now(), spawn_silence_probe(probe_host.clone())));
+        }
     };
+    if let Some((_, h)) = probe {
+        h.abort();
+    }
     let reason = if peer_said_close { DeadReason::Closed } else { reason };
     // Control WS is gone — report the disconnect to whoever is watching. The
     // last frame is logged so a phone-side disconnect we don't recognise yet can

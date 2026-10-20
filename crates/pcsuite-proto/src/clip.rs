@@ -208,6 +208,33 @@ pub fn command_register_remote(remote_device: &str) -> String {
     json!({"command": 6, "isOnline": true, "remoteDevice": remote_device}).to_string()
 }
 
+/// Clipboard text over the control WS: the official desktop's (7.0.x) way round a
+/// phone that never connects to 8904. Plain text, no encryption, both directions.
+/// The phone watches its own clipboard from the moment a session connects and
+/// sends each change as `CLIPBOARD_TEXT:<text>`; one it receives goes onto its
+/// clipboard, which it then reports back as a change of its own. It stops both
+/// on `RELAY_CONNECT_STATUS:1`, which the official desktop sends once its relay
+/// is up. We never send that: with 8904 up the same text then arrives twice
+/// (and is deduplicated), but a relay that stops pushing changes can't take the
+/// clipboard down with it.
+pub const CLIPBOARD_TEXT_PREFIX: &str = "CLIPBOARD_TEXT:";
+
+/// The phone's control WS takes frames up to netty's default 64 KiB and closes
+/// the connection over a bigger one, so longer text can only go over 8904.
+pub const CONTROL_CLIP_MAX: usize = 60 * 1024;
+
+/// The `CLIPBOARD_TEXT:` message for `text`, or `None` when it is too long to send.
+pub fn control_clip_text(text: &str) -> Option<String> {
+    let msg = format!("{CLIPBOARD_TEXT_PREFIX}{text}");
+    (msg.len() <= CONTROL_CLIP_MAX).then_some(msg)
+}
+
+/// The text of a phone `CLIPBOARD_TEXT:` message (`None` for any other message,
+/// or an empty one, which the phone itself ignores too).
+pub fn control_clip_text_from(msg: &str) -> Option<&str> {
+    msg.strip_prefix(CLIPBOARD_TEXT_PREFIX).filter(|t| !t.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +322,21 @@ mod tests {
         // a text clipboard yields no image ref
         let t = clip_text_json("pc0000", "mac", "nick", "hello", 0);
         assert!(clip_image_from_json(&t).is_none());
+    }
+
+    #[test]
+    fn control_clip_text_roundtrip() {
+        // Multi-line, non-ASCII text survives as-is (the phone sends it raw).
+        let text = "第一行\nline two: a:b";
+        let msg = control_clip_text(text).unwrap();
+        assert_eq!(msg, format!("CLIPBOARD_TEXT:{text}"));
+        assert_eq!(control_clip_text_from(&msg), Some(text));
+        // Other control messages and an empty clip are not clipboard text.
+        assert_eq!(control_clip_text_from("CLIPBOARD_TEXT:"), None);
+        assert_eq!(control_clip_text_from("SHADOW_LIKE:{}"), None);
+        // Too long for one control frame → only 8904 can carry it.
+        assert!(control_clip_text(&"x".repeat(CONTROL_CLIP_MAX)).is_none());
+        let fits = "x".repeat(CONTROL_CLIP_MAX - CLIPBOARD_TEXT_PREFIX.len());
+        assert!(control_clip_text(&fits).is_some());
     }
 }

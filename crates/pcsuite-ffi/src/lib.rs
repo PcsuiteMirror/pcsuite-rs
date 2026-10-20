@@ -177,10 +177,10 @@ mod ffi {
         fn stop_watch(&self);
         // Block until the clipboard's 8904 link state differs from `last`, then
         // return it: "off" (clipboard sync not enabled), "pending" (handshake
-        // running), "up" (the phone is connected to our 8904 relay — both
-        // directions work), "down" (the phone didn't connect within 5s of the
-        // handshake, or its connection ended — nothing syncs, though the session
-        // is otherwise fine). Pass "" to get the current state at once. Returns ""
+        // running), "up" (the phone is connected to our 8904 relay — text and
+        // images both work), "down" (the phone didn't connect within 5s of the
+        // handshake, or its connection ended — text still syncs over the control
+        // WS, images don't). Pass "" to get the current state at once. Returns ""
         // after stop_watch(). Run on a background thread.
         fn wait_clipboard_link(&self, last: String) -> String;
 

@@ -7,6 +7,12 @@
 //! key). The PC-internal 9199 bus / worker-ack dance is intentionally omitted —
 //! the phone only needs `startup` then `ready`.
 //!
+//! Text also rides the control WS as plain `CLIPBOARD_TEXT:` messages, the
+//! official desktop's fallback for a phone that never connects to 8904 (it
+//! happens, and then lasts until the phone's vdfs restarts). PC → phone uses it
+//! only while 8904 is down; phone → PC listens to both paths all the time.
+//! Images need 8904.
+//!
 //! The OS clipboard is reached through the [`ClipboardBackend`] trait so the core
 //! stays OS-agnostic (the frontend/CLI provides the backend).
 
@@ -84,12 +90,11 @@ pub struct ClipboardConfig {
     pub send_to_phone: bool,
 }
 
-/// Whether the phone is connected to our 8904 relay — the one link every
-/// clipboard frame rides, in both directions. The control-WS handshake can
-/// succeed while this never comes up (seen after the phone dropped a Wi-Fi
-/// session abruptly: the reconnected session got the phone's key, but the phone
-/// never connected back), and then nothing syncs while the session otherwise
-/// looks healthy — so it is tracked and surfaced on its own.
+/// Whether the phone is connected to our 8904 relay, which carries clipboard
+/// images and the encrypted text frames. The control-WS handshake can succeed
+/// while this never comes up (after a session that ended without `close`, the
+/// phone's vdfs stops connecting back until it restarts). Text then still syncs
+/// over the control WS, images don't — so it is tracked and surfaced on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipLink {
     /// Clipboard sync isn't enabled on this session.
@@ -98,7 +103,8 @@ pub enum ClipLink {
     Pending,
     /// The phone is connected to 8904.
     Up,
-    /// The phone didn't connect in time, or its connection ended.
+    /// The phone didn't connect in time, or its connection ended. Text still
+    /// syncs over the control WS.
     Down,
 }
 
@@ -136,6 +142,9 @@ pub(crate) struct Shared {
     apply_incoming: bool,
     /// 8904 link state, published to the session's watchers.
     link: watch::Sender<ClipLink>,
+    /// The session's control WS, which carries clipboard text while 8904 is down
+    /// (see [`clip::CLIPBOARD_TEXT_PREFIX`]). `None` for the standalone relay.
+    control: Option<ControlHandle>,
 }
 
 impl Shared {
@@ -216,6 +225,7 @@ pub async fn run_clipboard(cfg: ClipboardConfig, backend: Arc<dyn ClipboardBacke
         cfg.vdfs_fetch_port,
         cfg.recv_from_phone,
         watch::channel(ClipLink::Pending).0,
+        None,
     );
 
     // 8904 relay server (phone reverse-connects here)
@@ -457,6 +467,25 @@ async fn handle_8904(stream: TcpStream, shared: SharedRef, backend: Arc<dyn Clip
     Ok(())
 }
 
+/// Put clipboard text from the phone on the OS clipboard, unless it is what we
+/// just sent or received: the phone reports every write to its clipboard as a
+/// change, ours included, and with the control-WS path on top of 8904 the same
+/// text can arrive twice. `via` names the path, for the log.
+async fn apply_phone_text(shared: &SharedRef, backend: &Arc<dyn ClipboardBackend>, text: &str, via: &str) {
+    {
+        let mut sh = shared.lock().await;
+        if !sh.apply_incoming || sh.last_text.as_deref() == Some(text) || sh.recently_synced(text) {
+            return;
+        }
+        sh.last_text = Some(text.to_string());
+        sh.mark(text);
+    }
+    let backend = backend.clone();
+    let t = text.to_string();
+    let _ = tokio::task::spawn_blocking(move || backend.set_text(&t)).await;
+    tracing::info!(text = %preview(text), via, "[phone→PC] clipboard text → OS clipboard");
+}
+
 /// Process one inbound ruying frame (phone -> PC).
 async fn on_frame(frame: &RuyingFrame, shared: &SharedRef, backend: &Arc<dyn ClipboardBackend>) {
     let (phone_key, phone_iv) = {
@@ -485,25 +514,7 @@ async fn on_frame(frame: &RuyingFrame, shared: &SharedRef, backend: &Arc<dyn Cli
     match frame.byte_c {
         2 => {
             if let Some(clip_text) = clip::clip_text_from_json(&text) {
-                let write = {
-                    let mut sh = shared.lock().await;
-                    if !sh.apply_incoming
-                        || sh.last_text.as_deref() == Some(clip_text.as_str())
-                        || sh.recently_synced(&clip_text)
-                    {
-                        false
-                    } else {
-                        sh.last_text = Some(clip_text.clone());
-                        sh.mark(&clip_text);
-                        true
-                    }
-                };
-                if write {
-                    let backend = backend.clone();
-                    let t = clip_text.clone();
-                    let _ = tokio::task::spawn_blocking(move || backend.set_text(&t)).await;
-                    tracing::info!(text = %preview(&clip_text), "[phone→PC] clipboard text → OS clipboard");
-                }
+                apply_phone_text(shared, backend, &clip_text, "8904").await;
             } else if let Some(img) = clip::clip_image_from_json(&text) {
                 // Image clipboard: the frame carries only a path; pull the bytes over
                 // vdfs and drop them on the OS clipboard. Done off the 8904 read loop.
@@ -679,9 +690,17 @@ async fn fetch_image_task(img: clip::ImageRef, shared: SharedRef, backend: Arc<d
     }
 }
 
+/// Where the watcher sends a text change.
+enum TextRoute {
+    /// An encrypted ruying frame for the 8904 relay.
+    Relay(mpsc::Sender<Vec<u8>>, Vec<u8>),
+    /// A `CLIPBOARD_TEXT:` message for the control WS.
+    Control(ControlHandle, String),
+}
+
 /// Poll the OS clipboard and forward changes to the phone (PC -> phone). Text is
 /// sent inline; an image is staged to a temp file and sent as a vdfs reference (the
-/// phone then fetches it from our 5679 server).
+/// phone then fetches it from our 5679 server), which needs 8904.
 async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_name: String) {
     // seed last_text/image so we don't immediately resend whatever is already there
     {
@@ -704,32 +723,54 @@ async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_n
         let cur = cur.unwrap_or_default();
 
         if !cur.is_empty() {
-            // ── text ──
+            // ── text ── over 8904 while the phone is connected there, otherwise as
+            // plain text on the control WS (the official desktop's fallback).
             let to_send = {
                 let mut sh = shared.lock().await;
-                if sh.outgoing.is_none()
-                    || sh.last_text.as_deref() == Some(cur.as_str())
-                    || sh.recently_synced(&cur)
-                {
+                if sh.last_text.as_deref() == Some(cur.as_str()) || sh.recently_synced(&cur) {
                     None
-                } else {
+                } else if let Some(tx) = sh.outgoing.clone() {
                     sh.last_text = Some(cur.clone());
                     sh.mark(&cur);
                     let pc_id = config::clip_pc_id();
                     let json =
                         clip::clip_text_json(&pc_id, &device_name, config::CLIP_NICK, &cur, now_ms());
                     match build_frame(json.as_bytes(), &sh.pc_key, &sh.pc_iv, &sh.phone_id, &pc_id, 2) {
-                        Ok(frame) => sh.outgoing.clone().map(|tx| (tx, frame)),
+                        Ok(frame) => Some(TextRoute::Relay(tx, frame)),
                         Err(e) => {
                             tracing::warn!(err = %e, "build clipboard frame");
                             None
                         }
                     }
+                } else if let Some(control) = sh.control.clone() {
+                    sh.last_text = Some(cur.clone());
+                    match clip::control_clip_text(&cur) {
+                        Some(msg) => {
+                            sh.mark(&cur);
+                            Some(TextRoute::Control(control, msg))
+                        }
+                        None => {
+                            tracing::warn!(
+                                bytes = cur.len(),
+                                "[PC→phone] clipboard text too long for the control link and 8904 is down — not sent"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
                 }
             };
-            if let Some((tx, frame)) = to_send {
-                let _ = tx.send(frame).await;
-                tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text");
+            match to_send {
+                Some(TextRoute::Relay(tx, frame)) => {
+                    let _ = tx.send(frame).await;
+                    tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text");
+                }
+                Some(TextRoute::Control(control, msg)) => {
+                    let _ = control.send(msg).await;
+                    tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text (control link)");
+                }
+                None => {}
             }
             continue;
         }
@@ -808,6 +849,7 @@ pub(crate) fn new_shared(
     fetch_port: u16,
     apply_incoming: bool,
     link: watch::Sender<ClipLink>,
+    control: Option<ControlHandle>,
 ) -> SharedRef {
     Arc::new(Mutex::new(Shared {
         pc_key,
@@ -824,6 +866,7 @@ pub(crate) fn new_shared(
         last_image_sig: None,
         apply_incoming,
         link,
+        control,
     }))
 }
 
@@ -876,7 +919,9 @@ pub(crate) fn spawn_8904_server(
                     }
                     // Info, not warn: a graceful disconnect ends it too, just
                     // before this task is aborted.
-                    tracing::info!("phone's 8904 connection closed; clipboard sync is down until it reconnects");
+                    tracing::info!(
+                        "phone's 8904 connection closed; clipboard text goes over the control link until it reconnects"
+                    );
                     link.send_replace(ClipLink::Down);
                 }
                 Err(e) => {
@@ -895,6 +940,31 @@ pub(crate) fn spawn_watcher(
     device_name: String,
 ) -> JoinHandle<()> {
     tokio::spawn(async move { watcher(shared, backend, device_name).await })
+}
+
+/// Spawn the phone → PC half of the control-WS clipboard: put each
+/// `CLIPBOARD_TEXT:` the phone sends on the OS clipboard. Runs whether or not
+/// 8904 is up (see [`clip::CLIPBOARD_TEXT_PREFIX`] for why).
+pub(crate) fn spawn_control_listener(
+    control: ControlHandle,
+    shared: SharedRef,
+    backend: Arc<dyn ClipboardBackend>,
+) -> JoinHandle<()> {
+    use tokio::sync::broadcast::error::RecvError;
+    tokio::spawn(async move {
+        let mut rx = control.subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if let Some(text) = clip::control_clip_text_from(&msg) {
+                        apply_phone_text(&shared, &backend, text, "control").await;
+                    }
+                }
+                Err(RecvError::Lagged(n)) => tracing::warn!(n, "clipboard: missed control messages"),
+                Err(RecvError::Closed) => break,
+            }
+        }
+    })
 }
 
 /// How long to wait for the phone's key before re-sending `startup`, and how
@@ -961,7 +1031,9 @@ pub(crate) async fn clip_handshake(control: ControlHandle, shared: SharedRef, st
                     continue;
                 }
                 Err(_) => {
-                    tracing::warn!("clipboard: the phone never answered the handshake — clipboard sync is down");
+                    tracing::warn!(
+                        "clipboard: the phone never answered the handshake — text goes over the control link, images are off"
+                    );
                     shared.lock().await.link.send_replace(ClipLink::Down);
                     deadline = None;
                     continue;
@@ -1000,8 +1072,8 @@ async fn apply_shadow(control: &ControlHandle, shared: &SharedRef, t: &str) -> b
 
 /// After `ready`: give the phone [`RELAY_CONNECT_WAIT`] to connect to 8904, and
 /// mark the link down if it doesn't. The handshake alone proves nothing — the
-/// phone can answer it and still never connect back, and then the watcher has
-/// nowhere to send and nothing arrives, without a single error anywhere.
+/// phone can answer it and still never connect back, without a single error
+/// anywhere; text then falls back to the control WS and images stop.
 async fn await_relay(shared: &SharedRef) {
     let link = shared.lock().await.link.clone();
     let mut rx = link.subscribe();
@@ -1010,7 +1082,7 @@ async fn await_relay(shared: &SharedRef) {
         return;
     }
     tracing::warn!(
-        "clipboard: phone answered the handshake but didn't connect to 8904 within {}s — clipboard sync is down (disconnect and reconnect to restore)",
+        "clipboard: phone answered the handshake but didn't connect to 8904 within {}s — text goes over the control link, images are off",
         RELAY_CONNECT_WAIT.as_secs()
     );
     // Unless it connected in the meantime.
