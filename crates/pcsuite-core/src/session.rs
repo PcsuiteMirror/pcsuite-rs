@@ -18,12 +18,12 @@ use pcsuite_net::ws::{WsClient, WsFrame};
 use pcsuite_proto::clip::{self, PcInfo};
 use pcsuite_proto::PcIdentity;
 use pcsuite_proto::screen as screenmsg;
-use pcsuite_proto::screen::ScreenParams;
+use pcsuite_proto::screen::{AppWindow, ScreenParams};
 
 use crate::clipboard::{self, ClipLink, ClipboardBackend, ClipboardConfig};
 use crate::config;
 use crate::filetrans::FileTransConfig;
-use crate::screen::InputHandle;
+use crate::screen::{AppDisplay, InputHandle};
 use crate::wsconn::{open_ws, Tls};
 
 /// Handle to the shared control channel.
@@ -467,7 +467,7 @@ impl Session {
             params.frame_with_time,
         ))];
 
-        let (input, cursor) = match open_ws(
+        let (input, cursor, bg_cast) = match open_ws(
             &self.data_ip,
             10381,
             "/mirror/control",
@@ -481,11 +481,11 @@ impl Session {
                 tracing::info!("control-input WS 101 (/mirror/control)");
                 let ic = crate::screen::setup_input(ws, evt_tx.clone());
                 tasks.extend(ic.tasks);
-                (Some(ic.handle), ic.cursor)
+                (Some(ic.handle), ic.cursor, ic.bg_cast)
             }
             Err(e) => {
                 tracing::warn!(err = %e, "control-input channel unavailable (view-only)");
-                (None, crate::screen::closed_events())
+                (None, crate::screen::closed_events(), crate::screen::closed_events())
             }
         };
 
@@ -495,8 +495,57 @@ impl Session {
             input,
             events,
             cursor,
+            bg_cast,
             tasks,
         })
+    }
+
+    /// Open an app window (独立窗口): the phone moves `win.package` onto a virtual
+    /// display of its own and streams it here on `/mirror/app_screens`, one WS per
+    /// window. Needs mirroring running: the phone only injects input into app
+    /// windows through the mirror's `/mirror/control` (see
+    /// [`InputHandle::for_session`]), and 10381 is only open while it runs.
+    pub async fn open_app_window(&self, params: ScreenParams, win: AppWindow) -> Result<AppWindowStream> {
+        let mut ws =
+            open_ws(&self.data_ip, 10381, "/mirror/app_screens", config::SUBPROTOCOL_BASE, &self.token, 3)
+                .await
+                .context("app window WS")?;
+        ws.send_text(&screenmsg::screen_start_app(&params, &win)).await?;
+        tracing::info!(package = %win.package, win_id = %win.win_id, "app window WS 101; SCREEN_START sent");
+        let (tx, frames) = mpsc::channel::<Vec<u8>>(256);
+        let (info_tx, display) = watch::channel(None);
+        let task = tokio::spawn(crate::screen::app_video_loop(ws, tx, info_tx, params.frame_with_time));
+        Ok(AppWindowStream { frames, display, task })
+    }
+}
+
+/// One app window's frames, from [`Session::open_app_window`]. Dropping it
+/// closes the window's WS, which closes the window on the phone.
+pub struct AppWindowStream {
+    frames: mpsc::Receiver<Vec<u8>>,
+    display: watch::Receiver<Option<AppDisplay>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for AppWindowStream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl AppWindowStream {
+    /// Await the next raw frame; `None` once the phone closed the window.
+    pub async fn next_frame(&mut self) -> Option<Vec<u8>> {
+        self.frames.recv().await
+    }
+    /// The window's virtual display, once the phone has reported it.
+    pub fn display(&self) -> Option<AppDisplay> {
+        *self.display.borrow()
+    }
+    /// A receiver of the same, to read without holding the stream (whose owner
+    /// is usually parked in [`Self::next_frame`]).
+    pub fn display_watch(&self) -> watch::Receiver<Option<AppDisplay>> {
+        self.display.clone()
     }
 }
 
@@ -507,6 +556,7 @@ pub struct ScreenStream {
     input: Option<InputHandle>,
     events: mpsc::Receiver<String>,
     cursor: mpsc::Receiver<String>,
+    bg_cast: mpsc::Receiver<String>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -548,6 +598,11 @@ impl ScreenStream {
     /// header carries the sample rate and channel count.
     pub fn take_audio(&mut self) -> mpsc::Receiver<Vec<u8>> {
         std::mem::replace(&mut self.audio, crate::screen::closed_frames())
+    }
+    /// Take ownership of the `BG_CAST:` receiver (leaving a closed one): each
+    /// item is a message body — the phone's foreground app, or app-window news.
+    pub fn take_bg_cast(&mut self) -> mpsc::Receiver<String> {
+        std::mem::replace(&mut self.bg_cast, crate::screen::closed_events())
     }
 }
 

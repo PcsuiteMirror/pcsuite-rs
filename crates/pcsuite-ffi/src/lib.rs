@@ -68,6 +68,32 @@ mod ffi {
         // away). Returns "" when the stream ends / stop() is called. Use it to
         // place the PC's IME candidate window at the on-device caret.
         fn next_input_cursor(&self) -> String;
+        // Block for the next BG_CAST message body (JSON) from the phone: its
+        // foreground app ("appPackageName", "appName", "appBgCastType" 1 = the app
+        // can't go to a window) or what happened to an app window. "" = stopped.
+        fn next_bg_cast(&self) -> String;
+    }
+
+    extern "Rust" {
+        // One app window (独立窗口): an app on a virtual display of its own,
+        // from PcSession.open_app_window. Same frame format as PcScreen.
+        type PcAppWindow;
+        // Block for the next raw frame; empty = the phone closed the window (the
+        // app exited or was killed, or opened in another window) or stop().
+        fn next_frame(&self) -> Vec<u8>;
+        // Release the frame poller; dropping the handle closes the window.
+        fn stop(&self);
+        // "sessionId,width,height" of the window's virtual display, or "" until
+        // the phone has reported it.
+        fn display(&self) -> String;
+        // Input into this window — as PcSession's, aimed at its display. false
+        // until the display is known, or once mirroring stopped.
+        fn mouse(&self, action: u8, button: u8, x: i64, y: i64, w: i64, h: i64) -> bool;
+        fn scroll(&self, vscroll: i64, x: i64, y: i64, w: i64, h: i64) -> bool;
+        fn text(&self, s: String) -> bool;
+        fn delete_surrounding(&self, before: i64, after: i64) -> bool;
+        fn key(&self, keycode: i64) -> bool;
+        fn key_meta(&self, keycode: i64, metastate: i64) -> bool;
     }
 
     extern "Rust" {
@@ -88,6 +114,17 @@ mod ffi {
             frame_rate: i64,
             audio: bool,
         ) -> Result<PcScreen, String>;
+        // Open an app window for `package` (the phone moves the app onto a
+        // virtual display, launching it if needed). `win_id` is our name for the
+        // window; `width`/`height` its size (the phone takes the orientation).
+        // Needs start_screen() running: app-window input rides its channel.
+        fn open_app_window(
+            &self,
+            package: String,
+            win_id: String,
+            width: i64,
+            height: i64,
+        ) -> Result<PcAppWindow, String>;
         // Enable clipboard sync (text + images), built-in macOS backend. Direction:
         // recv = apply the phone's clipboard to this Mac (phone→PC); send = push this
         // Mac's clipboard to the phone (PC→phone). Pass both true for bidirectional.
@@ -597,9 +634,91 @@ pub struct PcScreen {
     cursor: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<String>>,
     // ADTS-framed AAC packets, polled on its own thread for the same reason.
     audio: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    // BG_CAST bodies (foreground app, app-window news), same reason.
+    bg_cast: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<String>>,
     // Set by stop(); the next_*() pollers observe it between short recv timeouts
     // and return empty so the polling threads break and drop this.
     stop: std::sync::atomic::AtomicBool,
+}
+
+pub struct PcAppWindow {
+    frames: tokio::sync::Mutex<pcsuite_core::AppWindowStream>,
+    display: tokio::sync::watch::Receiver<Option<pcsuite_core::AppDisplay>>,
+    // The mirror's input channel (screen 0); aimed at this window per call.
+    input: Option<pcsuite_core::InputHandle>,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl PcAppWindow {
+    fn next_frame(&self) -> Vec<u8> {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        rt().block_on(async {
+            let mut frames = self.frames.lock().await;
+            loop {
+                if self.stop.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                match tokio::time::timeout(Duration::from_millis(300), frames.next_frame()).await {
+                    Ok(opt) => return opt.unwrap_or_default(),
+                    Err(_) => continue,
+                }
+            }
+        })
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn display(&self) -> String {
+        match *self.display.borrow() {
+            Some(d) => format!("{},{},{}", d.session, d.width, d.height),
+            None => String::new(),
+        }
+    }
+
+    /// The mirror's input aimed at this window, once its display is known.
+    fn window_input(&self) -> Option<pcsuite_core::InputHandle> {
+        let session = (*self.display.borrow())?.session;
+        Some(self.input.as_ref()?.for_session(session))
+    }
+
+    fn mouse(&self, action: u8, button: u8, x: i64, y: i64, w: i64, h: i64) -> bool {
+        let Some(input) = self.window_input() else { return false };
+        let a = match action {
+            0 => MouseAction::Down,
+            1 => MouseAction::Up,
+            _ => MouseAction::Move,
+        };
+        let b = if button == 2 { MouseButton::Right } else { MouseButton::Left };
+        rt().block_on(input.mouse(a, b, x, y, w, h)).is_ok()
+    }
+
+    fn scroll(&self, vscroll: i64, x: i64, y: i64, w: i64, h: i64) -> bool {
+        let Some(input) = self.window_input() else { return false };
+        rt().block_on(input.scroll(vscroll, x, y, w, h)).is_ok()
+    }
+
+    fn text(&self, s: String) -> bool {
+        let Some(input) = self.window_input() else { return false };
+        rt().block_on(input.text(&s)).is_ok()
+    }
+
+    fn delete_surrounding(&self, before: i64, after: i64) -> bool {
+        let Some(input) = self.window_input() else { return false };
+        rt().block_on(input.delete_surrounding(before, after)).is_ok()
+    }
+
+    fn key(&self, keycode: i64) -> bool {
+        let Some(input) = self.window_input() else { return false };
+        rt().block_on(input.key(keycode)).is_ok()
+    }
+
+    fn key_meta(&self, keycode: i64, metastate: i64) -> bool {
+        let Some(input) = self.window_input() else { return false };
+        rt().block_on(input.key_meta(keycode, metastate)).is_ok()
+    }
 }
 
 impl PcScreen {
@@ -678,6 +797,24 @@ impl PcScreen {
             }
         })
     }
+
+    fn next_bg_cast(&self) -> String {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        rt().block_on(async {
+            let mut bg = self.bg_cast.lock().await;
+            loop {
+                if self.stop.load(Ordering::Relaxed) {
+                    return String::new();
+                }
+                match tokio::time::timeout(Duration::from_millis(300), bg.recv()).await {
+                    Ok(Some(s)) => return s,
+                    Ok(None) => return String::new(),
+                    Err(_) => continue,
+                }
+            }
+        })
+    }
 }
 
 impl PcSession {
@@ -709,11 +846,39 @@ impl PcSession {
         let events = stream.take_events();
         let cursor = stream.take_cursor();
         let audio_rx = stream.take_audio();
+        let bg_cast = stream.take_bg_cast();
         Ok(PcScreen {
             frames: tokio::sync::Mutex::new(stream),
             events: tokio::sync::Mutex::new(events),
             cursor: tokio::sync::Mutex::new(cursor),
             audio: tokio::sync::Mutex::new(audio_rx),
+            bg_cast: tokio::sync::Mutex::new(bg_cast),
+            stop: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn open_app_window(
+        &self,
+        package: String,
+        win_id: String,
+        width: i64,
+        height: i64,
+    ) -> Result<PcAppWindow, String> {
+        let input = self.input.lock().unwrap().clone();
+        if input.is_none() {
+            return Err("start mirroring first: app windows take their input through it".into());
+        }
+        let win = pcsuite_core::AppWindow { package, win_id, width, height };
+        let stream = rt()
+            .block_on(async {
+                let s = self.session.lock().await;
+                s.open_app_window(ScreenParams::default(), win).await
+            })
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(PcAppWindow {
+            display: stream.display_watch(),
+            frames: tokio::sync::Mutex::new(stream),
+            input,
             stop: std::sync::atomic::AtomicBool::new(false),
         })
     }

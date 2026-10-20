@@ -13,6 +13,18 @@ void* __swift_bridge__$Vec_PcScreen$get_mut(void* vec_ptr, uintptr_t index);
 uintptr_t __swift_bridge__$Vec_PcScreen$len(void* vec_ptr);
 void* __swift_bridge__$Vec_PcScreen$as_ptr(void* vec_ptr);
 
+typedef struct PcAppWindow PcAppWindow;
+void __swift_bridge__$PcAppWindow$_free(void* self);
+
+void* __swift_bridge__$Vec_PcAppWindow$new(void);
+void __swift_bridge__$Vec_PcAppWindow$drop(void* vec_ptr);
+void __swift_bridge__$Vec_PcAppWindow$push(void* vec_ptr, void* item_ptr);
+void* __swift_bridge__$Vec_PcAppWindow$pop(void* vec_ptr);
+void* __swift_bridge__$Vec_PcAppWindow$get(void* vec_ptr, uintptr_t index);
+void* __swift_bridge__$Vec_PcAppWindow$get_mut(void* vec_ptr, uintptr_t index);
+uintptr_t __swift_bridge__$Vec_PcAppWindow$len(void* vec_ptr);
+void* __swift_bridge__$Vec_PcAppWindow$as_ptr(void* vec_ptr);
+
 typedef struct PcSession PcSession;
 void __swift_bridge__$PcSession$_free(void* self);
 
@@ -78,7 +90,18 @@ void __swift_bridge__$PcScreen$stop(void* self);
 void* __swift_bridge__$PcScreen$next_privacy_event(void* self);
 void* __swift_bridge__$PcScreen$next_audio_frame(void* self);
 void* __swift_bridge__$PcScreen$next_input_cursor(void* self);
+void* __swift_bridge__$PcScreen$next_bg_cast(void* self);
+void* __swift_bridge__$PcAppWindow$next_frame(void* self);
+void __swift_bridge__$PcAppWindow$stop(void* self);
+void* __swift_bridge__$PcAppWindow$display(void* self);
+bool __swift_bridge__$PcAppWindow$mouse(void* self, uint8_t action, uint8_t button, int64_t x, int64_t y, int64_t w, int64_t h);
+bool __swift_bridge__$PcAppWindow$scroll(void* self, int64_t vscroll, int64_t x, int64_t y, int64_t w, int64_t h);
+bool __swift_bridge__$PcAppWindow$text(void* self, void* s);
+bool __swift_bridge__$PcAppWindow$delete_surrounding(void* self, int64_t before, int64_t after);
+bool __swift_bridge__$PcAppWindow$key(void* self, int64_t keycode);
+bool __swift_bridge__$PcAppWindow$key_meta(void* self, int64_t keycode, int64_t metastate);
 struct __private__ResultPtrAndPtr __swift_bridge__$PcSession$start_screen(void* self, int64_t max_size, int64_t bit_rate, int64_t frame_rate, bool audio);
+struct __private__ResultPtrAndPtr __swift_bridge__$PcSession$open_app_window(void* self, void* package, void* win_id, int64_t width, int64_t height);
 void* __swift_bridge__$PcSession$enable_clipboard(void* self, bool recv, bool send);
 void __swift_bridge__$PcSession$stop_clipboard(void* self);
 void __swift_bridge__$PcSession$enable_verify(void* self);

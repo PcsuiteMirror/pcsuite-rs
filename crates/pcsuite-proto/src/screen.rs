@@ -83,6 +83,49 @@ pub fn screen_start(p: &ScreenParams) -> String {
     )
 }
 
+/// One app window (独立窗口): an app the phone moves onto a virtual display of
+/// its own (launching it if it isn't in front) and streams on
+/// `/mirror/app_screens`, one WebSocket per window.
+#[derive(Clone, Debug)]
+pub struct AppWindow {
+    /// The app's package name.
+    pub package: String,
+    /// Our name for the window; the phone echoes it in `BG_CAST`.
+    pub win_id: String,
+    /// The window size. In the default mirror type the phone only takes the
+    /// orientation from it and renders at its own resolution.
+    pub width: i64,
+    pub height: i64,
+}
+
+/// The `SCREEN_START:` for an app window: the mirror's fields plus the phone's
+/// `SessionReq` app fields (`app_package_name`, `winId`, `video_width/height`).
+pub fn screen_start_app(p: &ScreenParams, w: &AppWindow) -> String {
+    let mut v = serde_json::to_value(p).expect("ScreenParams serialize");
+    v["app_package_name"] = w.package.clone().into();
+    v["winId"] = w.win_id.clone().into();
+    v["video_width"] = w.width.into();
+    v["video_height"] = w.height.into();
+    format!("SCREEN_START:{v}")
+}
+
+/// The virtual display behind an app window, from its `DEVICE_INFO:` reply:
+/// `(sessionId, video_width, video_height)`. The `sessionId` (90000 and up) is
+/// the display; input for the window carries it.
+pub fn parse_app_device_info(line: &str) -> Option<(i64, i64, i64)> {
+    let body = line.strip_prefix("DEVICE_INFO:")?;
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let id = v.get("sessionId")?.as_i64()?;
+    let dim = |k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+    Some((id, dim("video_width"), dim("video_height")))
+}
+
+/// The body of a `BG_CAST:` message (phone → PC on `/mirror/control`): the main
+/// screen's foreground app, or what happened to an app window.
+pub fn bg_cast_body(line: &str) -> Option<&str> {
+    line.strip_prefix("BG_CAST:")
+}
+
 /// Build the `req_authrity{"source":N}` text message (note: no `:` separator).
 pub fn req_authrity(source: i64) -> String {
     format!("req_authrity{{\"source\":{source}}}")
@@ -419,6 +462,23 @@ mod tests {
         );
         // Missing field → not locked (older phones omit it).
         assert_eq!(parse_device_info_lock(r#"DEVICE_INFO:{"sessionId":1}"#), Some(false));
+    }
+
+    #[test]
+    fn app_window_start_and_reply() {
+        let w = AppWindow { package: "com.android.bbkcalculator".into(), win_id: "w1".into(), width: 720, height: 1280 };
+        let msg = screen_start_app(&ScreenParams::default(), &w);
+        let v: serde_json::Value = serde_json::from_str(msg.strip_prefix("SCREEN_START:").unwrap()).unwrap();
+        assert_eq!(v["app_package_name"], "com.android.bbkcalculator");
+        assert_eq!(v["winId"], "w1");
+        assert_eq!(v["video_width"], 720);
+        assert_eq!(v["mime_type"], "video/hevc", "the mirror's own fields stay");
+        assert_eq!(
+            parse_app_device_info(r#"DEVICE_INFO:{"sessionId":90001,"video_width":1440,"video_height":3168,"is_lock":false}"#),
+            Some((90001, 1440, 3168))
+        );
+        assert_eq!(parse_app_device_info("SCREEN_START:{}"), None);
+        assert_eq!(bg_cast_body(r#"BG_CAST:{"appPackageName":"x"}"#), Some(r#"{"appPackageName":"x"}"#));
     }
 
     #[test]

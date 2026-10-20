@@ -131,6 +131,10 @@ extension PcScreenRef {
     public func next_input_cursor() -> RustString {
         RustString(ptr: __swift_bridge__$PcScreen$next_input_cursor(ptr))
     }
+
+    public func next_bg_cast() -> RustString {
+        RustString(ptr: __swift_bridge__$PcScreen$next_bg_cast(ptr))
+    }
 }
 extension PcScreen: Vectorizable {
     public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
@@ -182,6 +186,118 @@ extension PcScreen: Vectorizable {
 }
 
 
+public class PcAppWindow: PcAppWindowRefMut {
+    var isOwned: Bool = true
+
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+
+    deinit {
+        if isOwned {
+            __swift_bridge__$PcAppWindow$_free(ptr)
+        }
+    }
+}
+public class PcAppWindowRefMut: PcAppWindowRef {
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+}
+public class PcAppWindowRef {
+    var ptr: UnsafeMutableRawPointer
+
+    public init(ptr: UnsafeMutableRawPointer) {
+        self.ptr = ptr
+    }
+}
+extension PcAppWindowRef {
+    public func next_frame() -> RustVec<UInt8> {
+        RustVec(ptr: __swift_bridge__$PcAppWindow$next_frame(ptr))
+    }
+
+    public func stop() {
+        __swift_bridge__$PcAppWindow$stop(ptr)
+    }
+
+    public func display() -> RustString {
+        RustString(ptr: __swift_bridge__$PcAppWindow$display(ptr))
+    }
+
+    public func mouse(_ action: UInt8, _ button: UInt8, _ x: Int64, _ y: Int64, _ w: Int64, _ h: Int64) -> Bool {
+        __swift_bridge__$PcAppWindow$mouse(ptr, action, button, x, y, w, h)
+    }
+
+    public func scroll(_ vscroll: Int64, _ x: Int64, _ y: Int64, _ w: Int64, _ h: Int64) -> Bool {
+        __swift_bridge__$PcAppWindow$scroll(ptr, vscroll, x, y, w, h)
+    }
+
+    public func text<GenericIntoRustString: IntoRustString>(_ s: GenericIntoRustString) -> Bool {
+        __swift_bridge__$PcAppWindow$text(ptr, { let rustString = s.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func delete_surrounding(_ before: Int64, _ after: Int64) -> Bool {
+        __swift_bridge__$PcAppWindow$delete_surrounding(ptr, before, after)
+    }
+
+    public func key(_ keycode: Int64) -> Bool {
+        __swift_bridge__$PcAppWindow$key(ptr, keycode)
+    }
+
+    public func key_meta(_ keycode: Int64, _ metastate: Int64) -> Bool {
+        __swift_bridge__$PcAppWindow$key_meta(ptr, keycode, metastate)
+    }
+}
+extension PcAppWindow: Vectorizable {
+    public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
+        __swift_bridge__$Vec_PcAppWindow$new()
+    }
+
+    public static func vecOfSelfFree(vecPtr: UnsafeMutableRawPointer) {
+        __swift_bridge__$Vec_PcAppWindow$drop(vecPtr)
+    }
+
+    public static func vecOfSelfPush(vecPtr: UnsafeMutableRawPointer, value: PcAppWindow) {
+        __swift_bridge__$Vec_PcAppWindow$push(vecPtr, {value.isOwned = false; return value.ptr;}())
+    }
+
+    public static func vecOfSelfPop(vecPtr: UnsafeMutableRawPointer) -> Optional<Self> {
+        let pointer = __swift_bridge__$Vec_PcAppWindow$pop(vecPtr)
+        if pointer == nil {
+            return nil
+        } else {
+            return (PcAppWindow(ptr: pointer!) as! Self)
+        }
+    }
+
+    public static func vecOfSelfGet(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<PcAppWindowRef> {
+        let pointer = __swift_bridge__$Vec_PcAppWindow$get(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return PcAppWindowRef(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfGetMut(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<PcAppWindowRefMut> {
+        let pointer = __swift_bridge__$Vec_PcAppWindow$get_mut(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return PcAppWindowRefMut(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfAsPtr(vecPtr: UnsafeMutableRawPointer) -> UnsafePointer<PcAppWindowRef> {
+        UnsafePointer<PcAppWindowRef>(OpaquePointer(__swift_bridge__$Vec_PcAppWindow$as_ptr(vecPtr)))
+    }
+
+    public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
+        __swift_bridge__$Vec_PcAppWindow$len(vecPtr)
+    }
+}
+
+
 public class PcSession: PcSessionRefMut {
     var isOwned: Bool = true
 
@@ -210,6 +326,10 @@ public class PcSessionRef {
 extension PcSessionRef {
     public func start_screen(_ max_size: Int64, _ bit_rate: Int64, _ frame_rate: Int64, _ audio: Bool) throws -> PcScreen {
         try { let val = __swift_bridge__$PcSession$start_screen(ptr, max_size, bit_rate, frame_rate, audio); if val.is_ok { return PcScreen(ptr: val.ok_or_err!) } else { throw RustString(ptr: val.ok_or_err!) } }()
+    }
+
+    public func open_app_window<GenericIntoRustString: IntoRustString>(_ package: GenericIntoRustString, _ win_id: GenericIntoRustString, _ width: Int64, _ height: Int64) throws -> PcAppWindow {
+        try { let val = __swift_bridge__$PcSession$open_app_window(ptr, { let rustString = package.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), { let rustString = win_id.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), width, height); if val.is_ok { return PcAppWindow(ptr: val.ok_or_err!) } else { throw RustString(ptr: val.ok_or_err!) } }()
     }
 
     public func enable_clipboard(_ recv: Bool, _ send: Bool) throws -> () {

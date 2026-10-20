@@ -42,8 +42,8 @@ pub use mdfs::{Entry as FileEntry, ListKind};
 pub use notify::{run_notify, NotifyConfig};
 pub use pair::{qr_url, wait_for_phone, PhoneNotify};
 pub use presence::PresenceBeacon;
-pub use screen::{InputHandle, Screen};
-pub use session::{pre_ws_probe, ControlHandle, DeadReason, ScreenStream, Session};
+pub use screen::{AppDisplay, InputHandle, Screen};
+pub use session::{pre_ws_probe, AppWindowStream, ControlHandle, DeadReason, ScreenStream, Session};
 pub use share::{ShareConfig, ShareReceiver};
 pub use usb::{UsbConfig, UsbLink, UsbSession};
 pub use verify::{run_verify, VerifyConfig};
@@ -51,5 +51,5 @@ pub use verify::{run_verify, VerifyConfig};
 // Re-exports so frontends/CLIs depend only on this crate.
 pub use pcsuite_proto::input::{MouseAction, MouseButton};
 pub use pcsuite_proto::notify::Notification;
-pub use pcsuite_proto::screen::{parse_connect_center, ConnectCenterMsg, ScreenParams};
+pub use pcsuite_proto::screen::{parse_connect_center, AppWindow, ConnectCenterMsg, ScreenParams};
 pub use pcsuite_proto::PcIdentity;

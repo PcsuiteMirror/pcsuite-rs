@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{ReadHalf, WriteHalf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant, MissedTickBehavior};
 
@@ -37,9 +37,19 @@ pub(crate) enum WsCmd {
 #[derive(Clone)]
 pub struct InputHandle {
     tx: mpsc::Sender<WsCmd>,
+    /// The display the input goes to: 0 for the phone's screen, an app window's
+    /// virtual display (90000 and up) otherwise. Every app window shares the
+    /// mirror's `/mirror/control` and tells its events apart by `sessionId`.
+    session: i64,
 }
 
 impl InputHandle {
+    /// The same channel, aimed at display `session` (an app window's
+    /// `sessionId`; 0 = the phone's screen).
+    pub fn for_session(&self, session: i64) -> InputHandle {
+        InputHandle { tx: self.tx.clone(), session }
+    }
+
     /// Commit `text` into the phone's focused input field (IME `commitText`).
     /// Carries full Unicode — the right path for keyboard typing.
     pub async fn text(&self, text: &str) -> Result<()> {
@@ -113,6 +123,7 @@ impl InputHandle {
     }
 
     async fn send(&self, msg: String) -> Result<()> {
+        let msg = if self.session == 0 { msg } else { with_session(msg, self.session) };
         self.tx
             .send(WsCmd::Text(msg))
             .await
@@ -126,12 +137,45 @@ impl InputHandle {
 /// keepalive ping). Splitting the socket keeps the non-cancellation-safe `recv`
 /// off the same task that sends, so a frequent input send can never tear a
 /// half-read frame.
+/// Add `"sessionId": session` to a `PREFIX:{json}` input message (the phone
+/// routes events with an app window's id to that window's display).
+fn with_session(msg: String, session: i64) -> String {
+    let Some(colon) = msg.find(':') else { return msg };
+    let Ok(serde_json::Value::Object(mut body)) = serde_json::from_str(&msg[colon + 1..]) else {
+        return msg;
+    };
+    body.insert("sessionId".into(), session.into());
+    format!("{}{}", &msg[..=colon], serde_json::Value::Object(body))
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn app_window_input_carries_its_display() {
+        let m = with_session(input::mouse_event(MouseAction::Down, MouseButton::Left, 1, 2, 3, 4), 90001);
+        assert!(m.starts_with("MOUSE_EVENT:"));
+        let v: serde_json::Value = serde_json::from_str(&m["MOUSE_EVENT:".len()..]).unwrap();
+        assert_eq!(v["sessionId"], 90001);
+        assert_eq!(v["position"]["point_x"], 1, "the event itself is untouched");
+        let t = with_session(input::text_commit("你好:x"), 90002);
+        let v: serde_json::Value = serde_json::from_str(&t["TEXT_EVENT:".len()..]).unwrap();
+        assert_eq!(v["text"], "你好:x");
+        assert_eq!(v["sessionId"], 90002);
+        // Not a JSON body: passed through.
+        assert_eq!(with_session("PLAIN".into(), 90001), "PLAIN");
+    }
+}
+
 pub(crate) struct InputChannels {
     pub handle: InputHandle,
     pub tasks: Vec<JoinHandle<()>>,
     /// IME state: `"x,y"` (caret, phone pixel space), `"on"` (field focused), or
     /// `"off"` (focus lost).
     pub cursor: mpsc::Receiver<String>,
+    /// `BG_CAST:` bodies: the phone's foreground app, and app-window changes.
+    pub bg_cast: mpsc::Receiver<String>,
 }
 
 /// `evt_tx` is the **shared** privacy/secure-screen event channel: the caller owns
@@ -142,12 +186,14 @@ pub(crate) fn setup_input(ws: WsClient<Tls>, evt_tx: mpsc::Sender<String>) -> In
     let (rd, wr) = ws.split();
     let (cmd_tx, cmd_rx) = mpsc::channel::<WsCmd>(64);
     let (cur_tx, cur_rx) = mpsc::channel::<String>(32);
-    let reader = tokio::spawn(input_read_loop(rd, evt_tx, cur_tx, cmd_tx.clone()));
+    let (bg_tx, bg_rx) = mpsc::channel::<String>(32);
+    let reader = tokio::spawn(input_read_loop(rd, evt_tx, cur_tx, bg_tx, cmd_tx.clone()));
     let writer = tokio::spawn(input_write_loop(wr, cmd_rx));
     InputChannels {
-        handle: InputHandle { tx: cmd_tx },
+        handle: InputHandle { tx: cmd_tx, session: 0 },
         tasks: vec![reader, writer],
         cursor: cur_rx,
+        bg_cast: bg_rx,
     }
 }
 
@@ -600,6 +646,56 @@ pub(crate) async fn video_loop(
     stats.summary();
 }
 
+/// The virtual display behind an app window, as its `DEVICE_INFO:` describes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppDisplay {
+    /// The display id (90000 and up): what the window's input carries.
+    pub session: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// Read one app window's `/mirror/app_screens` WS: its `DEVICE_INFO` (to
+/// `info_tx`) and its frames, framed as on the mirror WS (to `tx`). Ends when
+/// the phone closes the window, which it does when the app exits or is killed,
+/// or opens in another window.
+pub(crate) async fn app_video_loop(
+    mut ws: WsClient<Tls>,
+    tx: mpsc::Sender<Vec<u8>>,
+    info_tx: watch::Sender<Option<AppDisplay>>,
+    with_time: bool,
+) {
+    let mut frames = 0u64;
+    loop {
+        match ws.recv().await {
+            Ok(WsFrame::Text(t)) => {
+                tracing::info!(target: "mirror_stats", kind = "app_window_text", "{}", t.chars().take(300).collect::<String>());
+                if let Some((session, width, height)) = screen::parse_app_device_info(&t) {
+                    info_tx.send_replace(Some(AppDisplay { session, width, height }));
+                }
+            }
+            Ok(WsFrame::Binary(b)) => {
+                let body = screen::strip_frame_header(&b, with_time);
+                if screen::is_audio_frame(body) || !screen::is_video_frame(&b) {
+                    continue;
+                }
+                frames += 1;
+                if tx.send(body.to_vec()).await.is_err() {
+                    break; // receiver dropped
+                }
+            }
+            Ok(WsFrame::Ping(p)) => {
+                if ws.send_pong(&p).await.is_err() {
+                    break;
+                }
+            }
+            Ok(WsFrame::Close) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    tracing::info!(frames, "[app window] stream ended");
+}
+
 /// Read the `/mirror/control` channel: forward parsed `NOTIFY_PASS` privacy
 /// events to `evt_tx`, and relay incoming pings to the writer half as pongs.
 /// `recv` is never cancelled here, so a half-read frame can't be lost.
@@ -607,6 +703,7 @@ async fn input_read_loop(
     mut rd: WsClient<ReadHalf<Tls>>,
     evt_tx: mpsc::Sender<String>,
     cur_tx: mpsc::Sender<String>,
+    bg_tx: mpsc::Sender<String>,
     cmd_tx: mpsc::Sender<WsCmd>,
 ) {
     let mut unhandled = 0u32;
@@ -625,6 +722,9 @@ async fn input_read_loop(
                 if let Some(state) = screen::parse_notify_pass(&t) {
                     // Privacy events are rare; drop rather than block if unread.
                     let _ = evt_tx.try_send(state.token().to_string());
+                } else if let Some(body) = screen::bg_cast_body(&t) {
+                    // Rare and small; drop rather than block if unread.
+                    let _ = bg_tx.try_send(body.to_string());
                 } else if let Some(locked) = screen::parse_is_look(&t) {
                     // Android 17's mid-mirror lock signal (see `parse_is_look`). The
                     // unlock needs no token: the first real frame clears the lock.
