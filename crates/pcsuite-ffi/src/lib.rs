@@ -2235,16 +2235,28 @@ async fn cloud_recv_once(save_dir: &str, tx: &tokio::sync::mpsc::UnboundedSender
         }
     };
 
-    let tx = tx.clone();
+    let forward_tx = tx.clone();
     let forward = move |ev: pcsuite_core::cloudshare::CloudEvent| {
         if let Some(json) = ev.to_file_trans_json() {
-            let _ = tx.send(json);
+            let _ = forward_tx.send(json);
         }
     };
     if let Err(e) = client.receive_pending(save_dir, &forward).await {
-        // A failed *query* (offline, expired token) is not a transfer failure —
-        // log it rather than telling the user a file could not be received.
-        tracing::debug!(error = %format!("{e:#}"), "云传输: poll failed");
+        if pcsuite_core::cloudshare::is_auth_error(&e) {
+            tracing::warn!(error = %format!("{e:#}"), "云传输: account token expired/invalid");
+            let _ = tx.send(
+                serde_json::json!({
+                    "type": "auth_expired",
+                    "source": "cloud",
+                    "error": format!("{e:#}"),
+                })
+                .to_string(),
+            );
+        } else {
+            // A failed *query* (offline, transient error) is not a transfer failure —
+            // log it rather than telling the user a file could not be received.
+            tracing::debug!(error = %format!("{e:#}"), "云传输: poll failed");
+        }
     }
     true
 }

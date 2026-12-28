@@ -308,6 +308,12 @@ impl CloudShare {
         let encoded = serde_json::to_vec(&body)?;
         let res = https::request(&self.host, method, path, &self.headers(), Some(&encoded)).await?;
 
+        if res.status == 401 || res.status == 403 {
+            bail!(
+                "{method} {path}: the account token was rejected (HTTP {}) — sign in again",
+                res.status
+            );
+        }
         if !res.ok() {
             bail!("{method} {path} failed: HTTP {}", res.status);
         }
@@ -555,6 +561,17 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether an error from [`CloudShare`] means the vivo account token is no
+/// longer accepted (expired or invalid) and the user needs to sign in again.
+pub fn is_auth_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("sign in again")
+        || text.contains("(code 1002)")
+        || text.contains("(code 1015)")
+        || text.contains("HTTP 401")
+        || text.contains("HTTP 403")
+}
+
 /// Turn a business code into something a user can act on. Codes are the
 /// client's own table; anything else is passed through with the server's text.
 fn describe_code(code: i64, msg: &str) -> String {
@@ -732,5 +749,25 @@ mod tests {
         assert_eq!(f.file_size, 10);
         // Absent sendSource defaults to the client's own fallback of 2.
         assert_eq!(f.send_source, json!(2));
+    }
+
+    #[test]
+    fn auth_error_detection_matches_token_expiry_codes() {
+        assert!(is_auth_error(&anyhow::anyhow!(
+            "/api/v1/upload/record: {}",
+            describe_code(1015, "token expired")
+        )));
+        assert!(is_auth_error(&anyhow::anyhow!(
+            "/api/v1/upload/record: {}",
+            describe_code(1002, "")
+        )));
+        assert!(is_auth_error(&anyhow::anyhow!(
+            "POST /api/v1/upload/record: HTTP 401"
+        )));
+        assert!(!is_auth_error(&anyhow::anyhow!(
+            "/api/v1/upload/record: {}",
+            describe_code(1001, "quota")
+        )));
+        assert!(!is_auth_error(&anyhow::anyhow!("connection refused")));
     }
 }
