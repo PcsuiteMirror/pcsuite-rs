@@ -387,6 +387,33 @@ pub async fn raw_request(
     http_request(host, CONTROL_PORT, method, route, token, device_id, payload.as_deref(), IO_TIMEOUT).await
 }
 
+/// Stream an APK to the phone's control plane; pcsuite saves the POST body to
+/// `/storage/emulated/0/Download/<apk_name>` and installs it. The body is the raw
+/// APK bytes (the endpoint writes them verbatim — the content-type is ignored).
+/// Must be called while a live [`Session`] is held, or the phone refuses the
+/// control-plane request and closes the socket with an empty reply.
+pub async fn install_apk(
+    host: &str,
+    token: &str,
+    device_id: &str,
+    apk_name: &str,
+    apk_bytes: &[u8],
+) -> Result<(u16, Vec<u8>)> {
+    let route =
+        format!("/upload/install-apk?apk_name={apk_name}&apk_path=/storage/emulated/0/Download/");
+    http_request(
+        host,
+        CONTROL_PORT,
+        "POST",
+        &route,
+        token,
+        device_id,
+        Some(apk_bytes),
+        Duration::from_secs(180),
+    )
+    .await
+}
+
 /// POST a JSON body to a `/pc_file_manager/*` route and parse the JSON reply.
 pub async fn post_json(
     host: &str,

@@ -292,6 +292,7 @@ async fn main() -> Result<()> {
         "thumb" => cmd_thumb(args).await,
         "probe" => cmd_probe(args).await,
         "push" => cmd_push(args).await,
+        "install" => cmd_install(args).await,
         "recv" => cmd_recv(args).await,
         "share-recv" => cmd_share_recv(args).await,
         "all" => cmd_all(args).await,
@@ -1093,6 +1094,40 @@ async fn cmd_push(args: Args) -> Result<()> {
         items.iter().filter(|it| !it.is_dir).count(),
         human_size(total)
     );
+    Ok(())
+}
+
+/// Install a local APK by streaming it to the phone's pcsuite `/upload/install-apk`
+/// control-plane endpoint (the same channel the official desktop uses to push its
+/// own updates). The phone saves the body to `Download/<name>` and installs it under
+/// pcsuite's authorised identity. Keeps the session alive across the upload.
+async fn cmd_install(args: Args) -> Result<()> {
+    let identity = config::default_identity();
+    if args.files.is_empty() {
+        anyhow::bail!("用法: pcsuite install (--usb | --phone <IP> [--remote]) <本地APK>");
+    }
+    let apk_path = std::path::PathBuf::from(&args.files[0]);
+    let apk_name = apk_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("APK 文件名无效")?
+        .to_string();
+    let apk_bytes =
+        std::fs::read(&apk_path).with_context(|| format!("读取 APK 失败: {}", apk_path.display()))?;
+    tracing::info!(name = %apk_name, bytes = apk_bytes.len(), "pcsuite install-apk");
+
+    let t = resolve_transport(&args, "install").await?;
+    let session = Session::connect(&t.data_ip, &t.token).await?;
+    let phone = session.phone_info(&t.pc_ip, &t.connect_type, &identity).await?;
+
+    let result =
+        mdfs::install_apk(&t.data_ip, &t.token, &phone.mobile_device_id, &apk_name, &apk_bytes).await;
+    drop(session);
+    cleanup_transport(&t, false).await;
+
+    let (status, resp) = result?;
+    let text = String::from_utf8_lossy(&resp);
+    println!("install-apk → HTTP {status} ({} bytes): {}", resp.len(), text.trim());
     Ok(())
 }
 
