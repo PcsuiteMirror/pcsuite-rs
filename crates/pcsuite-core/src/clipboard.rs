@@ -979,6 +979,19 @@ pub const SHADOW_STARTUP_RESENDS: u32 = 2;
 /// normally does within ~0.2s, over Wi-Fi and USB alike.
 pub const RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
 
+/// How long to wait before assuming the phone's vdfs is stuck on a stale record
+/// for this IP and trying the 8903 reset.
+const RELAY_RESET_WAIT: Duration = Duration::from_secs(3);
+
+/// Phone-side vdfs `CONNECT_DeviceServer` port (`q3/a.b()`).
+const VDFS_SERVER_PORT: u16 = 8903;
+
+/// 1-byte `-127` (`0x81`) payload with its 8-byte BE64 length prefix.
+/// Receiving this on 8903 triggers `handleDisconnect` (`p3/b.java` → `l3/r.b()`),
+/// which clears the stale `DeviceInfoInternal` and `DeviceClient` for the sender's
+/// IP without being blocked by `connectStatus == 0`.
+const VDFS_DISCONNECT_FRAME: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 1, 0x81];
+
 /// Drive the SHADOW_LIKE handshake over a shared control channel: send `startup`,
 /// wait for the phone's key/iv, store them, send `ready`.
 ///
@@ -992,7 +1005,12 @@ pub const RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// identical one is idempotent on the phone (it resets its PC record and answers
 /// again with its own stable key). After the last re-send we keep listening,
 /// as before: a late answer is still an answer.
-pub(crate) async fn clip_handshake(control: ControlHandle, shared: SharedRef, startup_msg: String) {
+pub(crate) async fn clip_handshake(
+    control: ControlHandle,
+    shared: SharedRef,
+    startup_msg: String,
+    vdfs_reset_host: Option<String>,
+) {
     use tokio::sync::broadcast::error::RecvError;
     // Subscribe before sending, so we can't miss a reply to our own startup...
     let mut rx = control.subscribe();
@@ -1001,7 +1019,7 @@ pub(crate) async fn clip_handshake(control: ControlHandle, shared: SharedRef, st
     // check the retained last-SHADOW_LIKE.
     if let Some(t) = control.last_shadow() {
         if apply_shadow(&control, &shared, &t).await {
-            await_relay(&shared).await;
+            await_relay(&control, &shared, &startup_msg, vdfs_reset_host.as_deref()).await;
             return;
         }
     }
@@ -1044,7 +1062,7 @@ pub(crate) async fn clip_handshake(control: ControlHandle, shared: SharedRef, st
         match next {
             Ok(t) => {
                 if apply_shadow(&control, &shared, &t).await {
-                    await_relay(&shared).await;
+                    await_relay(&control, &shared, &startup_msg, vdfs_reset_host.as_deref()).await;
                     return;
                 }
             }
@@ -1070,17 +1088,107 @@ async fn apply_shadow(control: &ControlHandle, shared: &SharedRef, t: &str) -> b
     true
 }
 
-/// After `ready`: give the phone [`RELAY_CONNECT_WAIT`] to connect to 8904, and
-/// mark the link down if it doesn't. The handshake alone proves nothing — the
-/// phone can answer it and still never connect back, without a single error
-/// anywhere; text then falls back to the control WS and images stop.
-async fn await_relay(shared: &SharedRef) {
+/// Ask the phone's vdfs TCP server (8903) to drop any stale PC connection entry
+/// matching our IP (`p3/b.java` `-127` → `handleDisconnect`), then pause briefly
+/// so the phone's handler finishes removing the entry before we re-handshake.
+async fn reset_phone_vdfs(phone_ip: &str) -> Result<()> {
+    let mut stream = timeout(
+        Duration::from_secs(2),
+        TcpStream::connect((phone_ip, VDFS_SERVER_PORT)),
+    )
+    .await
+    .with_context(|| format!("connect {phone_ip}:{VDFS_SERVER_PORT} timed out"))??;
+    stream.set_nodelay(true).ok();
+    stream.write_all(&VDFS_DISCONNECT_FRAME).await?;
+    stream.flush().await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Ok(())
+}
+
+/// After `ready`: give the phone time to connect to 8904. If it doesn't over
+/// Wi-Fi/Tailscale, its vdfs is likely stuck on a stale record for this IP from
+/// a previous abnormal disconnect; clear that record via 8903 and re-run the
+/// SHADOW_LIKE startup/ready exchange once on the same control WS before
+/// falling back to control-WS text only.
+async fn await_relay(
+    control: &ControlHandle,
+    shared: &SharedRef,
+    startup_msg: &str,
+    vdfs_reset_host: Option<&str>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+
     let link = shared.lock().await.link.clone();
-    let mut rx = link.subscribe();
-    let up = tokio::time::timeout(RELAY_CONNECT_WAIT, rx.wait_for(|l| *l == ClipLink::Up)).await;
-    if matches!(up, Ok(Ok(_))) {
+    let mut link_rx = link.subscribe();
+    let first_wait = if vdfs_reset_host.is_some() {
+        RELAY_RESET_WAIT
+    } else {
+        RELAY_CONNECT_WAIT
+    };
+    if matches!(
+        tokio::time::timeout(first_wait, link_rx.wait_for(|l| *l == ClipLink::Up)).await,
+        Ok(Ok(_))
+    ) {
         return;
     }
+
+    if let Some(phone_ip) = vdfs_reset_host {
+        tracing::warn!(
+            %phone_ip,
+            "clipboard: no 8904 connection within {}s — sending vdfs 8903 reset and retrying handshake",
+            first_wait.as_secs()
+        );
+        match reset_phone_vdfs(phone_ip).await {
+            Ok(()) => {
+                // Subscribe before re-sending startup so we only accept a fresh
+                // reply (not the retained one from the stuck attempt).
+                let mut ws_rx = control.subscribe();
+                let _ = control.send(startup_msg.to_string()).await;
+                let deadline = tokio::time::Instant::now() + SHADOW_REPLY_WAIT;
+                let mut re_ready = false;
+                loop {
+                    match tokio::time::timeout_at(deadline, ws_rx.recv()).await {
+                        Ok(Ok(t)) => {
+                            if apply_shadow(control, shared, &t).await {
+                                re_ready = true;
+                                break;
+                            }
+                        }
+                        Ok(Err(RecvError::Lagged(_))) => continue,
+                        Ok(Err(RecvError::Closed)) | Err(_) => break,
+                    }
+                }
+                if re_ready {
+                    if matches!(
+                        tokio::time::timeout(
+                            RELAY_CONNECT_WAIT,
+                            link_rx.wait_for(|l| *l == ClipLink::Up)
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    ) {
+                        tracing::info!("clipboard: 8904 recovered after vdfs 8903 reset");
+                        return;
+                    }
+                } else {
+                    tracing::warn!("clipboard: no fresh SHADOW_LIKE reply after vdfs 8903 reset");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(err = %e, %phone_ip, "clipboard: vdfs 8903 reset failed");
+                let rest = RELAY_CONNECT_WAIT.saturating_sub(first_wait);
+                if !rest.is_zero()
+                    && matches!(
+                        tokio::time::timeout(rest, link_rx.wait_for(|l| *l == ClipLink::Up)).await,
+                        Ok(Ok(_))
+                    )
+                {
+                    return;
+                }
+            }
+        }
+    }
+
     tracing::warn!(
         "clipboard: phone answered the handshake but didn't connect to 8904 within {}s — text goes over the control link, images are off",
         RELAY_CONNECT_WAIT.as_secs()

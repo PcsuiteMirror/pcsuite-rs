@@ -410,8 +410,17 @@ impl Session {
         };
         let startup = clip::shadow_startup(&pcinfo, 8904, 5679);
         let control = self.control.clone();
-        self.tasks
-            .push(tokio::spawn(clipboard::clip_handshake(control, shared, startup)));
+        // Over Wi-Fi / Tailscale, a prior abnormal disconnect can leave the phone's
+        // vdfs stuck thinking this IP is still connected (g3/h.o returns early).
+        // Passing the phone IP lets the handshake poke its 8903 server to clear
+        // that stale record once if 8904 doesn't come up.
+        let vdfs_reset_host = (cfg.connect_type != "USB").then(|| cfg.data_ip.clone());
+        self.tasks.push(tokio::spawn(clipboard::clip_handshake(
+            control,
+            shared,
+            startup,
+            vdfs_reset_host,
+        )));
         Ok(())
     }
 
